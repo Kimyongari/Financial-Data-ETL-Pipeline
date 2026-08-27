@@ -1,0 +1,277 @@
+# =============================================================================
+#  DART 자동 적재 파이프라인 — 로컬 개발 스택
+#
+#  Airflow 3.1.3 (LocalExecutor) + Postgres 17.10 × 2
+#
+#  Postgres 를 두 개 띄우는 이유: 웨어하우스(dart-postgres)와 Airflow
+#  메타데이터(airflow-postgres)는 백업 정책이 완전히 다르다. 웨어하우스는
+#  원문 때문에 100GB 단위로 커지고 재수집이 가능한 데이터이며, 메타데이터는
+#  작지만 잃으면 안 된다. 한 인스턴스에 두면 pg_dump 가 매번 웨어하우스를
+#  훑게 된다.
+#
+#  기동:   docker compose up -d
+#  UI:     http://localhost:8080   (.env 의 _AIRFLOW_WWW_USER_* 로 로그인)
+# =============================================================================
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:3.1.3
+  # DAG 에서 쓸 파이썬 패키지가 늘어나면 위 image 를 주석 처리하고
+  # 아래 build 를 켠 뒤 `docker compose build` 한다. (_PIP_ADDITIONAL_REQUIREMENTS
+  # 는 매 컨테이너 기동마다 설치를 반복하므로 임시 확인용으로만 쓴다)
+  # build: .
+  env_file:
+    - .env
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: >-
+      postgresql+psycopg2://${AIRFLOW_PG_USER}:${AIRFLOW_PG_PASSWORD}@airflow-postgres:5432/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: "http://airflow-apiserver:8080/execution/"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    AIRFLOW_CONFIG: /opt/airflow/config/airflow.cfg
+
+    # Airflow 3 은 2.x 와 달리 dags/·plugins/ 를 sys.path 에 자동으로 넣지 않는다.
+    # 공용 패키지(dart/, db/)는 /opt/airflow/packages 아래에 마운트하고,
+    # dags/ 는 DAG 들이 공유하는 pipeline_assets(Asset 이름표) import 를 위해 넣는다.
+    # 확인:  docker compose exec airflow-scheduler python -c "import sys; print(sys.path)"
+    PYTHONPATH: /opt/airflow/packages:/opt/airflow/dags
+
+    # db/connection.py 가 읽는 값. .env 의 DART_PG_HOST=localhost 를 덮어쓴다.
+    # (environment 가 env_file 보다 우선한다) 같은 코드가 로컬에서는 localhost,
+    # 컨테이너에서는 dart-postgres 로 붙는다.
+    DART_PG_HOST: dart-postgres
+
+    # 웨어하우스 접속 정보를 Airflow Connection 으로 주입한다.
+    # DAG 에서 PostgresHook(postgres_conn_id="dart_pg") 로 바로 쓸 수 있다.
+    AIRFLOW_CONN_DART_PG: >-
+      postgresql://${DART_PG_USER}:${DART_PG_PASSWORD}@dart-postgres:5432/${DART_PG_DB}
+
+    # OpenDART 인증키 (복수).
+    #
+    # 키당 일 20,000콜 제한이라 여러 개를 돌려 쓴다. 개별 키는 env_file 로
+    # DART_API_KEY_1..N 그대로 전달되고(Airflow 밖 순수 파이썬 스크립트도
+    # 동일하게 읽을 수 있다), 아래 Variable 은 DAG 편의용 JSON 배열이다.
+    #
+    #   from airflow.models import Variable
+    #   keys = [k for k in Variable.get("dart_api_keys", deserialize_json=True) if k]
+    #
+    # 키를 늘리면 .env 에 DART_API_KEY_5 를 추가하고 아래 배열에도 넣은 뒤
+    # docker compose up -d 로 재생성한다.
+    AIRFLOW_VAR_DART_API_KEYS: >-
+      ["${DART_API_KEY_1:-}","${DART_API_KEY_2:-}","${DART_API_KEY_3:-}","${DART_API_KEY_4:-}","${DART_API_KEY_5:-}","${DART_API_KEY_6:-}","${DART_API_KEY_7:-}"]
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./dart:/opt/airflow/packages/dart
+    - ./db:/opt/airflow/packages/db
+    - ./derived:/opt/airflow/packages/derived
+    - ./market:/opt/airflow/packages/market
+    - ./logs:/opt/airflow/logs
+    - ./config:/opt/airflow/config
+    - ./plugins:/opt/airflow/plugins
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on: &airflow-common-depends-on
+    airflow-postgres:
+      condition: service_healthy
+    dart-postgres:
+      condition: service_healthy
+
+services:
+  # ───────────────────────────────────────────────────────────────────────
+  #  DART 웨어하우스 — 실제 적재 대상
+  #  17.10 고정 — 마이너 버전까지 고정해야 환경 간 파싱·타입 동작 차이가 없다.
+  # ───────────────────────────────────────────────────────────────────────
+  dart-postgres:
+    image: postgres:17.10-alpine
+    container_name: darts-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DART_PG_USER}
+      POSTGRES_PASSWORD: ${DART_PG_PASSWORD}
+      POSTGRES_DB: ${DART_PG_DB}
+      # 한국어 정렬·대소문자 처리를 위해 명시
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
+    ports:
+      - "${DART_PG_PORT}:5432"
+    volumes:
+      - dart-pgdata:/var/lib/postgresql/data
+      # 최초 기동(빈 데이터 디렉터리)에만 실행된다. 이후 변경은 마이그레이션으로.
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    command:
+      # 원문 XML 이 TOAST 로 들어가고 재무가 1천만 행대로 커지는 것을 감안한 값.
+      # 로컬 개발 기준이며 운영에서는 별도 튜닝이 필요하다.
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=32MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - default_toast_compression=lz4   # pglz 보다 빠르고 압축률도 비슷하다
+      - -c
+      - log_min_duration_statement=3000
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DART_PG_USER} -d ${DART_PG_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ───────────────────────────────────────────────────────────────────────
+  #  Airflow 메타데이터 DB
+  # ───────────────────────────────────────────────────────────────────────
+  airflow-postgres:
+    image: postgres:17.10-alpine
+    container_name: darts-airflow-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${AIRFLOW_PG_USER}
+      POSTGRES_PASSWORD: ${AIRFLOW_PG_PASSWORD}
+      POSTGRES_DB: airflow
+    ports:
+      # 디버깅용으로만 노출. 외부에서 붙을 일이 없으면 이 줄을 지워도 된다.
+      - "${AIRFLOW_PG_PORT}:5432"
+    volumes:
+      - airflow-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_PG_USER} -d airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ───────────────────────────────────────────────────────────────────────
+  #  Airflow 초기화 — DB 마이그레이션 + 관리자 계정 생성 (1회성)
+  # ───────────────────────────────────────────────────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    container_name: darts-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -e
+        mkdir -p /opt/airflow/{logs,dags,plugins,config}
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/{logs,dags,plugins,config}
+        echo "── Airflow 버전 ──"
+        /entrypoint airflow version
+        echo "── 기본 설정파일 생성 ──"
+        /entrypoint airflow config list >/dev/null
+        echo "── OpenDART 공용 pool 생성 ──"
+        # 전 DAG 의 API 호출 태스크가 이 pool 을 공유한다. 슬롯 6 × 요청 간격 0.5s
+        # = 파이프라인 합산 분당 최대 720콜 (OpenDART 제한 1,000콜/분의 70%).
+        # 원문·재무 DAG 가 동시에 돌아도 이 상한을 넘지 못한다.
+        /entrypoint airflow pools set opendart_api 6 "OpenDART 분당 호출 제한 공유"
+        echo "── 초기화 완료 ──"
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD}
+    user: "0:0"
+    restart: "no"
+
+  # ───────────────────────────────────────────────────────────────────────
+  #  Airflow 3 구성요소
+  #  2.x 의 webserver 는 api-server 로, DAG 파싱은 dag-processor 로 분리됐다.
+  # ───────────────────────────────────────────────────────────────────────
+  airflow-apiserver:
+    <<: *airflow-common
+    container_name: darts-airflow-api
+    command: api-server
+    ports:
+      - "${AIRFLOW_PORT}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/version"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: darts-airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: darts-airflow-dagproc
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-triggerer:
+    <<: *airflow-common
+    container_name: darts-airflow-triggerer
+    command: triggerer
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  dart-pgdata:
+    name: darts-dart-pgdata
+  airflow-pgdata:
+    name: darts-airflow-pgdata
+
+# =============================================================================
+#  네트워크 대역을 반드시 고정한다.
+#
+#  Docker Desktop 의 기본 주소 풀이 이 스택에 192.168.80.0/20 을 배정했는데,
+#  사내 VPN(utun17)이 192.168.73~82 를 쓰고 있어 대역이 겹쳤다. 그 결과
+#  컨테이너 응답이 호스트로 돌아오지 않고 VPN 터널로 라우팅되어,
+#  포트는 열려 있고 TCP 핸드셰이크도 성립하는데 데이터만 오지 않는
+#  진단하기 까다로운 증상이 났다. (nginx 를 기본 브리지 172.17.0.0/16 에
+#  띄우면 정상이라 Docker 자체 문제가 아님이 확인됐다)
+#
+#  10.222.0.0/24 는 호스트 라우팅 테이블과 다른 Docker 네트워크 모두에
+#  겹치지 않는다. VPN 설정이 바뀌면 아래로 재확인할 것:
+#    netstat -rn -f inet | awk '$1 ~ /^(10|192\.168)\./ {print $1}' | sort -u
+# =============================================================================
+networks:
+  default:
+    name: darts_net
+    ipam:
+      config:
+        - subnet: 10.222.0.0/24
+          gateway: 10.222.0.1

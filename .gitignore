@@ -1,0 +1,20 @@
+# 비밀값
+.env
+
+logs/*
+!logs/.gitkeep
+
+# 파이썬
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# 에디터
+.idea/
+.DS_Store
+
+# 재생성 가능한 분석 원시 덤프 (scripts/da_survey.py 로 재생성)
+tests/da_location_survey_raw.json
