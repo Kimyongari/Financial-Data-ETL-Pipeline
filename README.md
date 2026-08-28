@@ -7,13 +7,7 @@ Airflow 3.1.3 (LocalExecutor) + PostgreSQL 17.10, 전부 docker compose로 뜬�
 
 ## 구조
 
-```
-OpenDART ──▶ dart_corp_list ─▶ dart_company ─▶ dart_report_meta ─▶ dart_report_origin  (공시 원문)
- (매일 07:00)                                                  └─▶ dart_fin_stmt ─▶ derived_calc_metrics
-                                                                    (재무 전계정)      (파생지표 계산)
-KRX ─────▶ market_daily_stock                                       derived_llm_da
- (매일 08:00, 전일 시세)                                             (LLM 감가상각 보완 — 수동 트리거)
-```
+![파이프라인 구조](docs/architecture.svg)
 
 DAG는 테이블당 하나씩이고, 화살표는 Airflow Asset으로 이어져 있다 —
 앞 DAG가 성공하면 뒤 DAG가 자동으로 출발한다. 하루 한 번 뿌리(corp_list)만
@@ -27,6 +21,17 @@ dags/                 Airflow 지시서 — 순서·스케줄·재시도만
 dart/  market/        API 클라이언트 (OpenDART / KRX) — 어디에도 의존하지 않음
 db/  derived/         SQL·적재·파생 계산 — dart/market을 쓸 수 있음
 ```
+
+## 기술 스택
+
+| 영역 | 사용 |
+|---|---|
+| 오케스트레이션 | Apache Airflow 3.1.3 — LocalExecutor, Asset 기반 DAG 연쇄, pool로 API 호출량 전역 제한 |
+| 저장소 | PostgreSQL 17.10 × 2 — 웨어하우스와 Airflow 메타DB 분리, 원문은 TOAST(lz4) 압축 저장 |
+| 언어 | Python 3.12 — requests, lxml(원문 파싱), psycopg2 |
+| 실행 환경 | Docker Compose — 라이브 마운트로 코드 즉시 반영 |
+| LLM | OpenAI 호환 API — structured output(json_schema)으로 감가상각 추출 |
+| 개발 도구 | uv(의존성), pytest(단위 테스트) |
 
 ## 테이블
 
