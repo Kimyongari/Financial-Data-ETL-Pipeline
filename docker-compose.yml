@@ -40,15 +40,14 @@ x-airflow-common: &airflow-common
     # 확인:  docker compose exec airflow-scheduler python -c "import sys; print(sys.path)"
     PYTHONPATH: /opt/airflow/packages:/opt/airflow/dags
 
-    # db/connection.py 가 읽는 값. .env 의 DART_PG_HOST=localhost 를 덮어쓴다.
-    # (environment 가 env_file 보다 우선한다) 같은 코드가 로컬에서는 localhost,
-    # 컨테이너에서는 dart-postgres 로 붙는다.
-    DART_PG_HOST: dart-postgres
+    # 웨어하우스가 원격 서버로 이관됨 (2026-08-28) —
+    # 호스트·접속 정보는 .env 의 DART_PG_* 가 단일 출처다. 로컬 dart-postgres
+    # 컨테이너는 이관 전 백업본으로만 남아 있다.
 
     # 웨어하우스 접속 정보를 Airflow Connection 으로 주입한다.
     # DAG 에서 PostgresHook(postgres_conn_id="dart_pg") 로 바로 쓸 수 있다.
     AIRFLOW_CONN_DART_PG: >-
-      postgresql://${DART_PG_USER}:${DART_PG_PASSWORD}@dart-postgres:5432/${DART_PG_DB}
+      postgresql://${DART_PG_USER}:${DART_PG_PASSWORD}@${DART_PG_HOST}:${DART_PG_PORT}/${DART_PG_DB}
 
     # OpenDART 인증키 (복수).
     #
@@ -88,14 +87,16 @@ services:
     image: postgres:17.10-alpine
     container_name: darts-pg
     restart: unless-stopped
+    # 이관(2026-08-28) 전의 로컬 백업본 — 계정을 dart/dartdb 로 고정한다.
+    # .env 의 DART_PG_* 는 이제 원격을 가리키므로 여기에 물리면 안 된다.
+    # (기존 데이터 볼륨이라 PASSWORD 는 초기화에만 쓰이고 실제 인증과 무관)
     environment:
-      POSTGRES_USER: ${DART_PG_USER}
-      POSTGRES_PASSWORD: ${DART_PG_PASSWORD}
-      POSTGRES_DB: ${DART_PG_DB}
-      # 한국어 정렬·대소문자 처리를 위해 명시
+      POSTGRES_USER: dart
+      POSTGRES_PASSWORD: unused-existing-volume
+      POSTGRES_DB: dartdb
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
     ports:
-      - "${DART_PG_PORT}:5432"
+      - "55432:5432"   # 로컬 백업 조회용
     volumes:
       - dart-pgdata:/var/lib/postgresql/data
       # 최초 기동(빈 데이터 디렉터리)에만 실행된다. 이후 변경은 마이그레이션으로.
@@ -117,7 +118,7 @@ services:
       - -c
       - log_min_duration_statement=3000
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DART_PG_USER} -d ${DART_PG_DB}"]
+      test: ["CMD-SHELL", "pg_isready -U dart -d dartdb"]
       interval: 10s
       timeout: 5s
       retries: 10

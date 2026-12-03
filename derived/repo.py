@@ -85,6 +85,10 @@ def llm_reset_rejected(*, max_attempts: int = 3) -> int:
 def llm_pending_rcept_nos() -> list[str]:
     return [no for (no,) in query(sql = sql.LLM_PENDING)]
 
+def llm_still_pending(rcept_nos: list[str]) -> list[str]:
+    """배치 중 아직 pending 인 것만 — 재시도 배치의 중복 파싱 방지."""
+    return [no for (no,) in query(sql = sql.LLM_STILL_PENDING, params = (rcept_nos,))]
+
 def llm_save(rcept_no: str, *, da_ppe = None, da_intang = None, da_rou = None,
              da_invprop = None, unit = None, fs_div = None, src_titles = None,
              status: str = "done", err: str | None = None, model: str | None = None) -> None:

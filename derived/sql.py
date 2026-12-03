@@ -329,6 +329,14 @@ UPDATE derived.llm_da
    AND parse_attempts < %s
 """
 
+# 배치 재시도용 — 주어진 접수번호 중 아직 pending 인 것만 (타임아웃으로 죽은
+# 배치가 재시도될 때 이미 저장된 건을 다시 파싱해 이중 과금하지 않기 위함)
+LLM_STILL_PENDING = """
+SELECT rcept_no FROM derived.llm_da
+ WHERE rcept_no = ANY(%s) AND parse_status = 'pending'
+ ORDER BY rcept_no
+"""
+
 # 연간(11011)을 먼저 파싱한다 — 연간이 분기 게이트의 기준이 되므로 (게이트 절 참조)
 LLM_PENDING = """
 SELECT rcept_no FROM derived.llm_da
