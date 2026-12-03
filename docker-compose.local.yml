@@ -1,0 +1,36 @@
+# =============================================================================
+#  로컬 백업 DB(darts-pg, 이관 전 데이터)로 파이프라인을 돌리기 위한 override.
+#
+#    docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
+#
+#  .env 의 DART_PG_* 는 원격 웨어하우스를 가리키므로, Airflow 컨테이너의
+#  접속 정보만 로컬 dart-postgres 로 덮어쓴다.
+#  접속 계정은 .env 의 DART_LOCAL_PG_USER / DART_LOCAL_PG_PASSWORD 다.
+#  호스트 포트는 다른 프로젝트와 겹치지 않게 55433·55434 로 옮겼다.
+# =============================================================================
+x-local-warehouse: &local-warehouse
+  DART_PG_HOST: dart-postgres
+  DART_PG_PORT: "5432"
+  DART_PG_DB: dartdb
+  DART_PG_USER: ${DART_LOCAL_PG_USER}
+  DART_PG_PASSWORD: ${DART_LOCAL_PG_PASSWORD}
+  AIRFLOW_CONN_DART_PG: >-
+    postgresql://${DART_LOCAL_PG_USER}:${DART_LOCAL_PG_PASSWORD}@dart-postgres:5432/dartdb
+
+services:
+  dart-postgres:
+    ports: !override
+      - "127.0.0.1:55433:5432"
+  airflow-postgres:
+    ports: !override
+      - "127.0.0.1:55434:5432"
+  airflow-init:
+    environment: *local-warehouse
+  airflow-apiserver:
+    environment: *local-warehouse
+  airflow-scheduler:
+    environment: *local-warehouse
+  airflow-dag-processor:
+    environment: *local-warehouse
+  airflow-triggerer:
+    environment: *local-warehouse

@@ -87,12 +87,15 @@ def derived_llm_da():
         return batches
 
     @task(
-        max_active_tis_per_dag=2,   # LLM 동시 호출 억제
-        execution_timeout=timedelta(minutes=60),
+        max_active_tis_per_dag=4,   # LLM 동시 호출 상한 — OpenRouter 429 가 잦아지면 낮출 것
+        # 제공사 혼잡 시 건당 1분+ 실측 — 50건 배치가 60분을 넘겨 죽은 적 있다
+        execution_timeout=timedelta(hours=3),
     )
     def parse_chunk(rcept_nos: list[str]) -> dict:
         """배치 하나 — 원문에서 변동표를 잘라 LLM 으로 추출해 저장한다."""
         llm.settings()   # 미설정이면 여기서 즉시 실패 — 헛돌지 않게
+        # 재시도 배치는 이미 저장된 건을 건너뛴다 (타임아웃 부분 완료 대비)
+        rcept_nos = repo.llm_still_pending(rcept_nos = rcept_nos)
         done = no_table = failed = 0
         tok_in = tok_out = 0
 

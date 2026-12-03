@@ -12,8 +12,10 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
+import time
 
 import requests
 
@@ -78,7 +80,11 @@ RESPONSE_SCHEMA = {
 }
 
 
-_REASONING_MODES = [{"enabled": False}, {"effort": "low"}, None]
+# effort:low 를 기본으로 한다 — glm-5.3-flash 실측(2026-08-28):
+#   enabled:false 를 받아주는 엔드포인트가 혼잡한 곳뿐이라 건당 60~80초로 라우팅되고,
+#   effort:low 는 전 제공사에서 2~4초 + 출력 토큰 1/20. (qwen 시절엔 enabled:false 가
+#   최선이었다 — 모델을 되돌리면 이 순서를 재실측할 것)
+_REASONING_MODES = [{"effort": "low"}, None]
 _state = {"mode": 0}   # 프로세스 안에서 성공한 추론 모드를 기억한다
 
 
@@ -97,9 +103,82 @@ def settings() -> dict:
             "api_key": key, "model": model}
 
 
+def _claude_schema() -> dict:
+    """RESPONSE_SCHEMA 를 Claude structured outputs 가 받는 형태로 바꾼다.
+
+    Claude 는 `type: ["string","null"]` 과 `enum` 을 한 속성에 같이 쓰면 400 이다
+    ("Enum value '원' does not match declared type", 2026-12-03 실측) — nullable enum 은
+    anyOf 로 풀어야 한다. 필드·허용값은 RESPONSE_SCHEMA 가 계속 단일 출처다.
+    """
+    schema = copy.deepcopy(RESPONSE_SCHEMA["json_schema"]["schema"])
+    for name, prop in schema["properties"].items():
+        if isinstance(prop.get("type"), list) and "enum" in prop:
+            schema["properties"][name] = {
+                "anyOf": [{"type": "string", "enum": [v for v in prop["enum"] if v is not None]},
+                          {"type": "null"}],
+                "description": prop.get("description", ""),
+            }
+    return schema
+
+
+def _extract_da_claude(sections: str, cfg: dict) -> dict:
+    """Claude API 네이티브 호출 (POST /v1/messages + output_config.format).
+
+    OpenAI 호환 계층(/v1/chat/completions)을 안 쓰는 이유 (2026-12-03 실측·공식 문서):
+      * temperature 0 이 400 ("`temperature` is deprecated for this model")
+      * reasoning_effort 가 무시돼 사고량을 못 줄인다 (같은 입력에 출력 토큰 218 vs 53)
+      * 문서가 "테스트·비교용, 운영용 아님" 으로 명시
+    thinking 은 끈다 (effort:low 와 함께) — 같은 표본 50건 실측 (2026-12-03, claude-haiku-5-5):
+        사고 켬(adaptive·low)  건당 5.6초 · 출력 944토큰 · 게이트 통과 13 · unit null 26
+        사고 끔(disabled·low)  건당 1.5초 · 출력  57토큰 · 게이트 통과 16 · unit null  5
+    표에서 숫자를 옮겨 적는 작업이라 사고 토큰이 비용의 절반을 넘기만 했다.
+    주의: 추출 구간에 단위 표기가 없으면 Haiku 는 unit 을 null(사고 켬) 또는 "원"(사고 끔)으로
+    답한다 — qwen 은 "천원"으로 추정했고 그게 게이트를 통과했었다 (같은 50건 통과 29).
+    모델을 Haiku 로 바꿔 전량 재실행하면 통과율이 떨어진다. docs/da-coverage-run.md 참조.
+    """
+    for attempt in range(6):
+        r = requests.post(
+            url = f"{cfg['base_url']}/messages",
+            headers = {"x-api-key": cfg["api_key"], "anthropic-version": "2023-06-01",
+                       "content-type": "application/json"},
+            json = {
+                "model": cfg["model"],
+                "max_tokens": 4096,
+                "thinking": {"type": "disabled"},
+                "messages": [{"role": "user", "content": PROMPT + sections}],
+                "output_config": {"effort": "low",
+                                  "format": {"type": "json_schema", "schema": _claude_schema()}},
+            },
+            timeout = 180,
+        )
+        # 429(rate limit)·529(과부하)·5xx 는 잠깐 쉬고 재시도 — 키를 다른 서비스와 같이 쓴다
+        if r.status_code in (429, 500, 502, 503, 529) and attempt < 5:
+            time.sleep(min(float(r.headers.get("retry-after") or 2 ** attempt), 60))
+            continue
+        break
+    if r.status_code >= 400:
+        raise RuntimeError(f"Claude API {r.status_code}: {r.text[:300]}")
+    body = r.json()
+    if body.get("stop_reason") != "end_turn":   # refusal·max_tokens 는 스키마 보장이 없다
+        raise RuntimeError(f"Claude stop_reason={body.get('stop_reason')}")
+    text = next(b["text"] for b in body["content"] if b["type"] == "text")
+    out = json.loads(text)
+    usage = body.get("usage", {})
+    return {
+        "da_ppe": out.get("da_ppe"), "da_intang": out.get("da_intang"),
+        "da_rou": out.get("da_rou"), "da_invprop": out.get("da_invprop"),
+        "unit": out.get("unit"), "fs_div": out.get("fs_div"),
+        "model": cfg["model"],
+        "prompt_tokens": usage.get("input_tokens", 0),
+        "completion_tokens": usage.get("output_tokens", 0),
+    }
+
+
 def extract_da(sections: str) -> dict:
     """변동표 텍스트 → 4성분 dict. 실패는 예외로 던진다 (호출자가 failed 기록)."""
     cfg = settings()
+    if "api.anthropic.com" in cfg["base_url"]:
+        return _extract_da_claude(sections = sections, cfg = cfg)
     r = requests.post(
         url = f"{cfg['base_url']}/chat/completions",
         headers = {"Authorization": f"Bearer {cfg['api_key']}"},
@@ -116,6 +195,10 @@ def extract_da(sections: str) -> dict:
             # enabled:false → 거부 시 effort:low → 그것도 거부 시 생략. 성공 모드 기억.
             **( {"reasoning": _REASONING_MODES[_state["mode"]]}
                 if _REASONING_MODES[_state["mode"]] is not None else {} ),
+            # GenOS/vLLM 서빙용 thinking 끄기 — qwen3 는 기본 ON 이라 이게 없으면
+            # 건당 수십 초 + finish_reason=length 로 잘린다 (2026-08-28 실측 1186).
+            # OpenRouter 등 다른 게이트웨이는 이 필드를 무시한다.
+            "chat_template_kwargs": {"enable_thinking": False},
         },
         timeout = 120,
     )
