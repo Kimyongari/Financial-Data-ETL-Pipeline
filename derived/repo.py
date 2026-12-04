@@ -38,6 +38,10 @@ def fill_da_fca() -> int:
     return _run(sql.FILL_DA_FCA)
 
 def fill_da_llm() -> int:
+    """게이트를 잃은 llm 값을 먼저 빼고, 통과분을 채운다. 반환은 채운 행 수."""
+    lost = _run(sql.CLEAR_DA_LLM_LOST)
+    if lost:
+        log.info("게이트 통과가 취소된 llm 값 %s행을 비움 (diff·approx 가 다시 채운다)", f"{lost:,}")
     return _run(sql.FILL_DA_LLM)
 
 def fill_da_diff() -> int:
@@ -104,6 +108,7 @@ def llm_gate() -> dict:
 
     연간을 먼저 판정해야(①→③) 분기가 그 연간을 기준으로 쓸 수 있다(②).
     기준 연간이 끝내 없는 분기만 분기말 자산 규모로 판정한다(④).
+    연간이 나중에 통과하거나 취소되면 이미 판정된 분기도 다시 판정한다(③-1).
     밴드는 실측 기반 초기값 — 기각률을 보고 조정한다:
         asset_scale 0.01~1.2  (단위 오인 ×10·×194 차단이 목적, 관대하게)
         timeseries  0.4~2.5   (인접 연도 fca 대비)
@@ -113,6 +118,8 @@ def llm_gate() -> dict:
         "all_null_rejected": _run(sql.GATE_ALL_NULL),
         "annual_scale": _run(sql.GATE_ANNUAL_SCALE, (0.01, 1.2)),
         "annual_timeseries_rejected": _run(sql.GATE_ANNUAL_TIMESERIES, (0.4, 2.5)),
+        # 연간 판정이 끝난 뒤, 분기 판정 전에 — 기준 연간이 바뀐 분기를 다시 판정 대상으로
+        "quarters_reopened": _run(sql.GATE_REOPEN_QUARTERS),
         "quarter_vs_fca": _run(sql.GATE_QUARTER_VS_FCA, (0.8, 1.25)),
         "quarter_vs_llm": _run(sql.GATE_QUARTER_VS_LLM, (0.8, 1.25)),
         "quarter_scale": _run(sql.GATE_QUARTER_SCALE, (0.01, 1.2)),
