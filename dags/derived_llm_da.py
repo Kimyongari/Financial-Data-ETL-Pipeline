@@ -87,7 +87,7 @@ def derived_llm_da():
         return batches
 
     @task(
-        max_active_tis_per_dag=4,   # LLM 동시 호출 상한 — OpenRouter 429 가 잦아지면 낮출 것
+        max_active_tis_per_dag=8,   # LLM 동시 호출 상한 — 429 가 잦아지면 낮출 것
         # 제공사 혼잡 시 건당 1분+ 실측 — 50건 배치가 60분을 넘겨 죽은 적 있다
         execution_timeout=timedelta(hours=3),
     )
@@ -100,28 +100,33 @@ def derived_llm_da():
         tok_in = tok_out = 0
 
         for i, rcept_no in enumerate(rcept_nos, start = 1):
+            rows = repo.llm_pending_rows(rcept_no = rcept_no)   # [(fs_div, 기준 수)]
             text = repo.origin_text(rcept_no = rcept_no)
-            sec = extract.da_note_sections(file_cts = text) if text else None
-            if not sec:
-                repo.llm_save(rcept_no, status = "no_table")
-                no_table += 1
-                continue
-            try:
-                out = llm.extract_da(sections = sec["text"])
-            except Exception as e:   # LLM 응답 이상·네트워크 — 건별 기록, 배치는 계속
-                repo.llm_save(rcept_no, status = "failed", err = str(e)[:500])
-                failed += 1
-                continue
-            # fs_div 는 추출기의 구조 판정(제목의 '(연결)')이 LLM 의 주장보다 신뢰도 높다
-            repo.llm_save(rcept_no, status = "done", model = out["model"],
-                          da_ppe = out["da_ppe"], da_intang = out["da_intang"],
-                          da_rou = out["da_rou"], da_invprop = out["da_invprop"],
-                          unit = out["unit"],
-                          fs_div = sec["fs_div"] or out["fs_div"],
-                          src_titles = " | ".join(sec["titles"])[:500])
-            done += 1
-            tok_in += out["prompt_tokens"]
-            tok_out += out["completion_tokens"]
+            # 원문 하나에 연결·별도 주석이 함께 있다 — 기준마다 따로 잘라 따로 읽는다
+            for fs_div, n_bases in rows:
+                sec = extract.da_note_sections(file_cts = text, fs_div = fs_div) if text else None
+                # 기준을 알 수 없는 입력(전문 스캔)은 그 보고서에 기준이 하나뿐일 때만 쓴다
+                if sec and sec["fs_div"] is None and n_bases > 1:
+                    sec = None
+                if not sec:
+                    repo.llm_save(rcept_no, fs_div, status = "no_table")
+                    no_table += 1
+                    continue
+                try:
+                    out = llm.extract_da(sections = sec["text"])
+                except Exception as e:   # LLM 응답 이상·네트워크 — 건별 기록, 배치는 계속
+                    repo.llm_save(rcept_no, fs_div, status = "failed", err = str(e)[:500])
+                    failed += 1
+                    continue
+                # 단위는 원문 표 헤더가 모델 추측보다 우선한다
+                repo.llm_save(rcept_no, fs_div, status = "done", model = out["model"],
+                              da_ppe = out["da_ppe"], da_intang = out["da_intang"],
+                              da_rou = out["da_rou"], da_invprop = out["da_invprop"],
+                              unit = extract.resolve_unit(out["unit"], sec["units"]),
+                              src_titles = " | ".join(sec["titles"])[:500])
+                done += 1
+                tok_in += out["prompt_tokens"]
+                tok_out += out["completion_tokens"]
             if i % 10 == 0:
                 log.info("진행 %d/%d (성공 %d · 표없음 %d · 실패 %d)",
                          i, len(rcept_nos), done, no_table, failed)
@@ -134,16 +139,18 @@ def derived_llm_da():
 
     @task
     def gate(_batches: list[dict]) -> dict:
-        """게이트 3층(규모→시계열→연간 대비) — 판정을 llm_da 에 기록한다.
+        """게이트(빈 값→규모→시계열→연간 대비→분기 규모) — 판정을 llm_da 에 기록한다.
 
         _batches 는 순서 고정용(모든 parse_chunk 완료 대기) — 내용은 안 쓴다.
         판정 대상은 DB 에서 직접 집는다: parse_status='done' AND gate_passed IS NULL
         (이전 런의 미판정 잔여분도 함께 처리된다).
         """
         r = repo.llm_gate()
-        log.info("게이트 — 연간 규모판정 %s · 시계열 기각 %s · 분기(fca기준) %s · 분기(llm기준) %s",
-                 f"{r['annual_scale']:,}", f"{r['annual_timeseries_rejected']:,}",
-                 f"{r['quarter_vs_fca']:,}", f"{r['quarter_vs_llm']:,}")
+        log.info("게이트 — 빈 값 기각 %s · 연간 규모판정 %s · 시계열 기각 %s · "
+                 "분기(fca기준) %s · 분기(llm기준) %s · 분기(자산규모) %s",
+                 f"{r['all_null_rejected']:,}", f"{r['annual_scale']:,}",
+                 f"{r['annual_timeseries_rejected']:,}", f"{r['quarter_vs_fca']:,}",
+                 f"{r['quarter_vs_llm']:,}", f"{r['quarter_scale']:,}")
         return r
 
     @task

@@ -89,26 +89,33 @@ def llm_still_pending(rcept_nos: list[str]) -> list[str]:
     """배치 중 아직 pending 인 것만 — 재시도 배치의 중복 파싱 방지."""
     return [no for (no,) in query(sql = sql.LLM_STILL_PENDING, params = (rcept_nos,))]
 
-def llm_save(rcept_no: str, *, da_ppe = None, da_intang = None, da_rou = None,
-             da_invprop = None, unit = None, fs_div = None, src_titles = None,
+def llm_pending_rows(rcept_no: str) -> list[tuple[str, int]]:
+    """원문 하나에서 아직 안 읽은 기준들 — [(fs_div, 그 보고서의 기준 수)]."""
+    return query(sql = sql.LLM_PENDING_ROWS, params = (rcept_no,))
+
+def llm_save(rcept_no: str, fs_div: str, *, da_ppe = None, da_intang = None, da_rou = None,
+             da_invprop = None, unit = None, src_titles = None,
              status: str = "done", err: str | None = None, model: str | None = None) -> None:
     _run(sql.LLM_SAVE, (da_ppe, da_intang, da_rou, da_invprop,
-                        unit, fs_div, src_titles, status, err, model, rcept_no))
+                        unit, src_titles, status, err, model, rcept_no, fs_div))
 
 def llm_gate() -> dict:
-    """게이트 3층 실행 — 실행 순서가 곧 우선순위다.
+    """게이트 실행 — 실행 순서가 곧 우선순위다. 비교는 전부 같은 기준끼리.
 
     연간을 먼저 판정해야(①→③) 분기가 그 연간을 기준으로 쓸 수 있다(②).
+    기준 연간이 끝내 없는 분기만 분기말 자산 규모로 판정한다(④).
     밴드는 실측 기반 초기값 — 기각률을 보고 조정한다:
         asset_scale 0.01~1.2  (단위 오인 ×10·×194 차단이 목적, 관대하게)
         timeseries  0.4~2.5   (인접 연도 fca 대비)
         quarter     0.8~1.25  (정답 40건 실측에서 오류가 전부 이 밖이었다)
     """
     return {
+        "all_null_rejected": _run(sql.GATE_ALL_NULL),
         "annual_scale": _run(sql.GATE_ANNUAL_SCALE, (0.01, 1.2)),
         "annual_timeseries_rejected": _run(sql.GATE_ANNUAL_TIMESERIES, (0.4, 2.5)),
         "quarter_vs_fca": _run(sql.GATE_QUARTER_VS_FCA, (0.8, 1.25)),
         "quarter_vs_llm": _run(sql.GATE_QUARTER_VS_LLM, (0.8, 1.25)),
+        "quarter_scale": _run(sql.GATE_QUARTER_SCALE, (0.01, 1.2)),
     }
 
 def llm_status() -> list[tuple]:
