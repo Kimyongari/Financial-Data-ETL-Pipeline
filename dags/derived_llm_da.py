@@ -146,10 +146,11 @@ def derived_llm_da():
         (이전 런의 미판정 잔여분도 함께 처리된다).
         """
         r = repo.llm_gate()
-        log.info("게이트 — 빈 값 기각 %s · 연간 규모판정 %s · 시계열 기각 %s · "
+        log.info("게이트 — 빈 값 기각 %s · 연간 규모판정 %s · 시계열 기각 %s · 분기 재판정 대상 %s · "
                  "분기(fca기준) %s · 분기(llm기준) %s · 분기(자산규모) %s",
                  f"{r['all_null_rejected']:,}", f"{r['annual_scale']:,}",
-                 f"{r['annual_timeseries_rejected']:,}", f"{r['quarter_vs_fca']:,}",
+                 f"{r['annual_timeseries_rejected']:,}", f"{r['quarters_reopened']:,}",
+                 f"{r['quarter_vs_fca']:,}",
                  f"{r['quarter_vs_llm']:,}", f"{r['quarter_scale']:,}")
         return r
 

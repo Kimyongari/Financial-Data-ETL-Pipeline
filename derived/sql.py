@@ -320,6 +320,20 @@ UPDATE derived.calc_metrics m
      = (v.corp_code, v.fs_div, v.bsns_year, v.reprt_code)
 """
 
+# llm 값 회수 — 재판정·재파싱으로 게이트 통과가 취소된 llm 값은 calc_metrics 에서 뺀다.
+# FILL_DA_LLM 은 통과분을 채우기만 하고 지우지 않아서, 이게 없으면 기각된 값이 남는다.
+# 빈 칸은 같은 실행의 diff·approx 가 다시 채운다. ebitda_op 도 da 에서 나오므로 함께 비운다.
+CLEAR_DA_LLM_LOST = """
+UPDATE derived.calc_metrics m
+   SET da = NULL, da_source = NULL, ebitda_op = NULL
+ WHERE m.da_source = 'llm'
+   AND NOT EXISTS (
+        SELECT 1 FROM derived.llm_da l
+         WHERE (l.corp_code, l.bsns_year, l.reprt_code, l.fs_div)
+             = (m.corp_code, m.bsns_year, m.reprt_code, m.fs_div)
+           AND l.parse_status = 'done' AND l.gate_passed)
+"""
+
 # 4순위 approx — 같은 해 연간 da × 경과분기/4. 연간이 없으면(당해年) 전년 연간으로
 _APPROX_TMPL = """
 UPDATE derived.calc_metrics q
@@ -486,6 +500,26 @@ UPDATE derived.llm_da t
          LIMIT 1) ref ON true
  WHERE t.rcept_no = llm.rcept_no AND t.fs_div = llm.fs_div
    AND llm.da_won / ref.da NOT BETWEEN %s AND %s
+"""
+
+# ③-1 분기 재판정 — 게이트는 gate_passed IS NULL 인 행만 판정하므로 한 번 판정된 분기는
+#      기준이 바뀌어도 그대로 남는다. 다음 두 경우 판정을 지워 이번 실행의 ②·④가 다시 보게 한다.
+#        · 기준 연간이 없어 분기 규모(④)로 판정됐는데, 그 뒤 같은 해·같은 기준 LLM 연간이 통과
+#        · LLM 연간 대비(②)로 판정됐는데, 그 기준 연간이 더는 통과가 아님 (재파싱·시계열 기각)
+#      2026-12 실측: 원문 재수집 뒤 ④ 판정 분기 10,967건이 연간을 얻었고, ④ 통과분의 26% 가
+#      연간 대비로는 기각됐다 (docs/da-validation.md "분기 재판정").
+_ANNUAL_LLM_PASSED = """
+        SELECT 1 FROM derived.llm_da a
+         WHERE a.corp_code = q.corp_code AND a.bsns_year = q.bsns_year
+           AND a.fs_div = q.fs_div AND a.reprt_code = '11011'
+           AND a.parse_status = 'done' AND a.gate_passed"""
+
+GATE_REOPEN_QUARTERS = f"""
+UPDATE derived.llm_da q
+   SET gate_passed = NULL, gate_ratio = NULL, gate_basis = NULL
+ WHERE q.parse_status = 'done' AND q.reprt_code <> '11011'
+   AND ((q.gate_basis = 'quarter_scale' AND EXISTS ({_ANNUAL_LLM_PASSED}))
+     OR (q.gate_basis = 'annual_llm' AND NOT EXISTS ({_ANNUAL_LLM_PASSED})))
 """
 
 # ② 분기 — 연간 기준 교차검증. 기준 선택이 파라미터로 갈린다:
