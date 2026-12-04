@@ -187,28 +187,72 @@ UPDATE derived.calc_metrics m
 #  감가상각 — 1순위 fca (CF 표준 4계정, 결정적)
 # ─────────────────────────────────────────────────────────────────────────────
 
-_DA_PARTS = ["ifrs-full_AdjustmentsForDepreciationExpense",
-             # 실측 보강(2026-08-26): dart_ 접두 변형이 ifrs-full_ 보다 흔하다
-             # (729곳 vs 651곳) — 복원 명세에는 없었으나 빼면 커버리지 절반이 날아간다
-             "dart_AdjustmentsForDepreciationExpense",
-             "dart_AdjustmentsForDepreciationRightofuseAssets",
-             "ifrs-full_AdjustmentsForAmortisationExpense",
-             "dart_AdjustmentsForAmortisationExpense",
-             "dart_AdjustmentsForDepreciationInvestmentProperty"]
+# 성분별 표준 계정. 실측 보강(2026-08-26): dart_ 접두 변형이 ifrs-full_ 보다 흔하다
+# (729곳 vs 651곳). Adjustments 가 붙지 않은 ifrs-full_*Expense 도 CF 에 쓰는 회사가
+# 있다 (2026-12 실측 약 300곳).
+_DA_STD = {
+    "ppe":     ["ifrs-full_AdjustmentsForDepreciationExpense",
+                "dart_AdjustmentsForDepreciationExpense",
+                "ifrs-full_DepreciationExpense"],
+    "intang":  ["ifrs-full_AdjustmentsForAmortisationExpense",
+                "dart_AdjustmentsForAmortisationExpense",
+                "ifrs-full_AmortisationExpense"],
+    "rou":     ["dart_AdjustmentsForDepreciationRightofuseAssets",
+                "ifrs-full_DepreciationRightofuseAssets"],
+    "invprop": ["dart_AdjustmentsForDepreciationInvestmentProperty",
+                "ifrs-full_DepreciationInvestmentProperty"],
+}
+_DA_STD_ALL = [i for ids in _DA_STD.values() for i in ids]
+
+# 표준 코드를 안 쓴 줄은 계정명으로 성분을 가린다 (공백 제거 후 완전 일치).
+# 2026-12 실측: CF 감가상각 줄 1만여 개가 '-표준계정코드 미사용-' 이고, 사용권자산·
+# 투자부동산 상각은 대부분 이렇게 적혀 있어 표준 코드만 더하면 fca 값이 빠진다
+# (fca 7,302행, 빠진 몫 중앙값 15%). 대손상각비 등은 패턴에 걸리지 않는다.
+_NM = r"regexp_replace(account_nm, '\s', '', 'g')"
+_DA_NAME = {
+    "ppe":     r"^(유형자산)?감가상각비(조정)?$",
+    "intang":  r"^무형자산(감가)?상각비(조정)?$",
+    "rou":     r"^(사용권자산|리스자산|사용권)(감가)?상각비(조정)?$",
+    "invprop": r"^투자부동산(감가)?상각비(조정)?$",
+}
+# 유형·무형을 한 줄로 적은 합계 ("감가상각비및무형자산상각비", "감가상각비와상각비의조정")
+_DA_TOTAL_NAME = r"감가상각.*(및|와|ㆍ|·|,).*|.*(및|와|ㆍ|·|,).*감가상각"
+
+
+def _da_part(part: str) -> str:
+    """성분 하나 = 표준 코드 합계, 없으면 계정명 합계 (같은 성분을 두 번 세지 않는다)."""
+    std = _ids(_FLOW, "CF", _DA_STD[part])
+    name = _sum(_FLOW, f"sj_div = 'CF' AND account_id NOT IN ({', '.join(repr(i) for i in _DA_STD_ALL)})"
+                       f" AND account_id NOT LIKE '%DepreciationAndAmortisationExpense'"
+                       f" AND {_NM} ~ '{_DA_NAME[part]}'")
+    return f"COALESCE({std}, {name})"
+
+
+_DA_TOTAL = _sum(_FLOW, f"sj_div = 'CF' AND (account_id LIKE '%DepreciationAndAmortisationExpense'"
+                        f" OR (account_id NOT IN ({', '.join(repr(i) for i in _DA_STD_ALL)})"
+                        f"     AND {_NM} ~ '{_DA_TOTAL_NAME}' AND {_NM} ~ '상각비'"
+                        f"     AND {_NM} !~ '(대손|환입|손상|처분|평가)'))")
 
 FILL_DA_FCA = f"""
 UPDATE derived.calc_metrics m
    SET da = s.da, da_source = 'fca'
   FROM (SELECT corp_code, bsns_year, reprt_code, fs_div,
-               COALESCE({_ids(_FLOW, 'CF', _DA_PARTS)},
-                        {_sum(_FLOW, "sj_div = 'CF' AND account_id LIKE '%DepreciationAndAmortisationExpense'")}
-               ) AS da
-          FROM dart.fin_stmt
-         WHERE sj_div = 'CF'
-         GROUP BY 1, 2, 3, 4) s
+               -- 유형·무형이 모두 없으면 합계 줄로 대신하고, 사용권·투자부동산은 따로 더한다
+               coalesce(CASE WHEN ppe IS NULL AND intang IS NULL THEN total
+                             ELSE coalesce(ppe, 0) + coalesce(intang, 0) END, 0)
+               + coalesce(rou, 0) + coalesce(invprop, 0) AS da,
+               (ppe IS NULL AND intang IS NULL AND total IS NULL
+                AND rou IS NULL AND invprop IS NULL) AS none
+          FROM (SELECT corp_code, bsns_year, reprt_code, fs_div,
+                       {_da_part('ppe')} AS ppe, {_da_part('intang')} AS intang,
+                       {_da_part('rou')} AS rou, {_da_part('invprop')} AS invprop,
+                       {_DA_TOTAL} AS total
+                  FROM dart.fin_stmt
+                 WHERE sj_div = 'CF'
+                 GROUP BY 1, 2, 3, 4) p) s
  WHERE (m.corp_code, m.bsns_year, m.reprt_code, m.fs_div)
      = (s.corp_code, s.bsns_year, s.reprt_code, s.fs_div)
-   AND s.da IS NOT NULL
+   AND s.da IS NOT NULL AND NOT s.none
    AND (m.da IS DISTINCT FROM s.da OR m.da_source IS DISTINCT FROM 'fca')
 """
 
@@ -302,19 +346,20 @@ UPDATE derived.calc_metrics m
 #  llm_da — 대상 등록·게이트·요약
 # ─────────────────────────────────────────────────────────────────────────────
 
-# da 가 비었고(fca 로 못 채움) 원문이 있는 보고서를 대상으로 등록한다.
-# 한 원문(rcept_no)에 연결·별도 행이 모두 비어 있으면 연결(CFS)을 우선한다.
+# 정확한 값(fca·llm)이 없고 원문이 있는 행을 (원문, 기준) 단위로 등록한다.
+# 한 원문에는 연결 주석과 별도 주석이 함께 있으므로 기준마다 한 건씩이다.
+# 근사값(diff·approx)으로 먼저 채워진 행도 대상이다 — FILL_DA_LLM 이 근사값을
+# 덮어쓰도록 되어 있는데 대상에서 빠지면 영영 근사값으로 남는다 (매일 도는
+# calc_metrics 가 approx 를 먼저 채우므로 새 보고서는 거의 다 여기에 해당한다).
 LLM_SEED_TARGETS = """
 INSERT INTO derived.llm_da (rcept_no, corp_code, bsns_year, reprt_code, fs_div)
-SELECT DISTINCT ON (r.rcept_no)
-       r.rcept_no, m.corp_code, m.bsns_year, m.reprt_code, m.fs_div
+SELECT r.rcept_no, m.corp_code, m.bsns_year, m.reprt_code, m.fs_div
   FROM derived.calc_metrics m
   JOIN dart.report_meta r
     ON r.corp_code = m.corp_code AND r.bsns_year = m.bsns_year
    AND r.reprt_code = m.reprt_code AND r.doc_status = 'done'
- WHERE m.da IS NULL
- ORDER BY r.rcept_no, (m.fs_div = 'CFS') DESC
-ON CONFLICT (rcept_no) DO NOTHING
+ WHERE m.da IS NULL OR m.da_source IN ('diff', 'approx')
+ON CONFLICT (rcept_no, fs_div) DO NOTHING
 """
 
 # 게이트 기각분을 pending 으로 되돌린다 — 수동 트리거마다 재파싱하기 위해.
@@ -332,35 +377,52 @@ UPDATE derived.llm_da
 # 배치 재시도용 — 주어진 접수번호 중 아직 pending 인 것만 (타임아웃으로 죽은
 # 배치가 재시도될 때 이미 저장된 건을 다시 파싱해 이중 과금하지 않기 위함)
 LLM_STILL_PENDING = """
-SELECT rcept_no FROM derived.llm_da
+SELECT DISTINCT rcept_no FROM derived.llm_da
  WHERE rcept_no = ANY(%s) AND parse_status = 'pending'
  ORDER BY rcept_no
+"""
+
+# 원문 하나에서 아직 안 읽은 기준들 + 그 보고서의 calc_metrics 기준 수.
+# 기준 수가 1 이면 기준을 알 수 없는 입력(전문 스캔)도 그 행에 써도 된다.
+LLM_PENDING_ROWS = """
+SELECT l.fs_div,
+       (SELECT count(DISTINCT m.fs_div) FROM derived.calc_metrics m
+         WHERE m.corp_code = l.corp_code AND m.bsns_year = l.bsns_year
+           AND m.reprt_code = l.reprt_code) AS n_bases
+  FROM derived.llm_da l
+ WHERE l.rcept_no = %s AND l.parse_status = 'pending'
+ ORDER BY l.fs_div
 """
 
 # 연간(11011)을 먼저 파싱한다 — 연간이 분기 게이트의 기준이 되므로 (게이트 절 참조)
 LLM_PENDING = """
 SELECT rcept_no FROM derived.llm_da
  WHERE parse_status = 'pending'
- ORDER BY (reprt_code = '11011') DESC NULLS LAST, rcept_no
+ GROUP BY rcept_no
+ ORDER BY bool_or(reprt_code = '11011') DESC NULLS LAST, rcept_no
 """
 
 LLM_SAVE = """
 UPDATE derived.llm_da
    SET da_ppe = %s, da_intang = %s, da_rou = %s, da_invprop = %s,
-       unit = %s, fs_div = coalesce(%s, fs_div), src_titles = %s,
+       unit = %s, src_titles = %s,
        parse_status = %s, parse_err = %s, model = %s, parsed_at = now(),
        parse_attempts = parse_attempts + 1
- WHERE rcept_no = %s
+ WHERE rcept_no = %s AND fs_div = %s
 """
 
-# ── 게이트 3층 — 정답 없는 회사(=LLM 대상)를 검증하는 방어층 ─────────────────
+# ── 게이트 — 정답 없는 회사(=LLM 대상)를 검증하는 방어층 ─────────────────────
 #
-# 절대 정답(fca)이 없어서 LLM 을 쓰는 것이므로, "정답 대조" 대신 세 겹으로 거른다:
+# 모든 비교는 같은 기준(연결끼리·별도끼리)으로 한다 (2026-12 v10 — 이전에는 별도
+# 분기를 연결 연간과 비교하는 경우가 있었다).
+# 절대 정답(fca)이 없어서 LLM 을 쓰는 것이므로, "정답 대조" 대신 여러 겹으로 거른다:
+#   ⓪ all_null      네 성분이 모두 비었으면 기각 (예전에는 판정불가로 섞여 집계됐다)
 #   ① asset_scale   연간 da / 상각대상자산 잔액(BS, 결정적으로 앎) — 규모 타당성.
 #                    단위 오인(×194 실측) 같은 큰 오류를 잡는다
 #   ② annual_*      분기 da 를 연간 da 대비 ÷4·÷2·×¾ 로 교차검증.
 #                    기준은 fca 연간 우선, 없으면 ①을 통과한 LLM 연간
 #   ③ timeseries    ①을 통과한 연간도 인접 연도 fca 와 크게 어긋나면 기각
+#   ④ quarter_scale 기준 연간이 없는 분기 — 분기말 자산 잔액 대비 규모(연환산)로 ①과 같은 밴드
 # 그래서 파싱 순서가 연간 우선이다(LLM_PENDING의 ORDER BY) — 연간이 분기의 기준이 된다.
 
 _DA_WON = """(coalesce(l.da_ppe,0) + coalesce(l.da_intang,0)
@@ -376,8 +438,8 @@ _ASSET_BASE_IDS = ["ifrs-full_PropertyPlantAndEquipment",
 # ① 연간 — 자산 잔액 대비 규모 타당성. 밴드 파라미터 (low, high)
 GATE_ANNUAL_SCALE = f"""
 WITH llm AS (
-    SELECT l.rcept_no, l.corp_code, l.bsns_year,
-           coalesce(l.fs_div, 'CFS') AS want_fs,
+    SELECT l.rcept_no, l.fs_div, l.corp_code, l.bsns_year,
+           l.fs_div AS want_fs,
            {_DA_WON} AS da_won
       FROM derived.llm_da l
      WHERE l.parse_status = 'done' AND l.gate_passed IS NULL AND l.reprt_code = '11011'
@@ -399,13 +461,13 @@ UPDATE derived.llm_da t
          WHERE a.corp_code = llm.corp_code AND a.bsns_year = llm.bsns_year AND a.base > 0
          ORDER BY (a.fs_div = llm.want_fs) DESC, (a.fs_div = 'CFS') DESC
          LIMIT 1) a ON true
- WHERE t.rcept_no = llm.rcept_no AND llm.da_won > 0
+ WHERE t.rcept_no = llm.rcept_no AND t.fs_div = llm.fs_div AND llm.da_won > 0
 """
 
 # ③ 연간 — 인접 연도 fca 연간과 크게 어긋나면 기각 (①을 통과한 것만 재검)
 GATE_ANNUAL_TIMESERIES = f"""
 WITH llm AS (
-    SELECT l.rcept_no, l.corp_code, l.bsns_year, {_DA_WON} AS da_won
+    SELECT l.rcept_no, l.fs_div, l.corp_code, l.bsns_year, {_DA_WON} AS da_won
       FROM derived.llm_da l
      WHERE l.parse_status = 'done' AND l.reprt_code = '11011'
        AND l.gate_passed AND l.gate_basis = 'asset_scale'
@@ -417,11 +479,12 @@ UPDATE derived.llm_da t
   JOIN LATERAL (
         SELECT m.da FROM derived.calc_metrics m
          WHERE m.corp_code = llm.corp_code AND m.reprt_code = '11011'
+           AND m.fs_div = llm.fs_div
            AND m.da_source = 'fca' AND m.da > 0
            AND abs(m.bsns_year - llm.bsns_year) = 1
-         ORDER BY m.bsns_year DESC, (m.fs_div = 'CFS') DESC
+         ORDER BY m.bsns_year DESC
          LIMIT 1) ref ON true
- WHERE t.rcept_no = llm.rcept_no
+ WHERE t.rcept_no = llm.rcept_no AND t.fs_div = llm.fs_div
    AND llm.da_won / ref.da NOT BETWEEN %s AND %s
 """
 
@@ -429,7 +492,7 @@ UPDATE derived.llm_da t
 #    basis='annual_fca' 는 calc_metrics 의 fca 연간, 'annual_llm' 은 게이트 통과 LLM 연간
 _GATE_QUARTER_TMPL = """
 WITH llm AS (
-    SELECT l.rcept_no, l.corp_code, l.bsns_year, coalesce(l.fs_div, 'CFS') AS want_fs,
+    SELECT l.rcept_no, l.fs_div, l.corp_code, l.bsns_year,
            {da_won} AS da_won,
            CASE l.reprt_code WHEN '11013' THEN 0.25 WHEN '11012' THEN 0.5
                              WHEN '11014' THEN 0.75 END AS factor
@@ -443,7 +506,8 @@ UPDATE derived.llm_da t
        gate_basis = '{basis}'
   FROM llm
   JOIN LATERAL ({ref_sql}) ref ON true
- WHERE t.rcept_no = llm.rcept_no AND llm.da_won > 0 AND ref.annual_won > 0
+ WHERE t.rcept_no = llm.rcept_no AND t.fs_div = llm.fs_div
+   AND llm.da_won > 0 AND ref.annual_won > 0
 """
 
 GATE_QUARTER_VS_FCA = _GATE_QUARTER_TMPL.format(
@@ -452,7 +516,7 @@ GATE_QUARTER_VS_FCA = _GATE_QUARTER_TMPL.format(
         SELECT m.da::numeric AS annual_won FROM derived.calc_metrics m
          WHERE m.corp_code = llm.corp_code AND m.bsns_year = llm.bsns_year
            AND m.reprt_code = '11011' AND m.da_source = 'fca' AND m.da > 0
-         ORDER BY (m.fs_div = llm.want_fs) DESC, (m.fs_div = 'CFS') DESC
+           AND m.fs_div = llm.fs_div
          LIMIT 1""")
 
 GATE_QUARTER_VS_LLM = _GATE_QUARTER_TMPL.format(
@@ -465,8 +529,47 @@ GATE_QUARTER_VS_LLM = _GATE_QUARTER_TMPL.format(
           FROM derived.llm_da a
          WHERE a.corp_code = llm.corp_code AND a.bsns_year = llm.bsns_year
            AND a.reprt_code = '11011' AND a.parse_status = 'done' AND a.gate_passed
-         ORDER BY (a.fs_div = llm.want_fs) DESC
+           AND a.fs_div = llm.fs_div
          LIMIT 1""")
+
+# ⓪ 네 성분이 모두 비었거나 0 — 판정할 값이 없다
+GATE_ALL_NULL = """
+UPDATE derived.llm_da
+   SET gate_passed = false, gate_basis = 'all_null', gate_ratio = NULL
+ WHERE parse_status = 'done' AND gate_passed IS NULL
+   AND coalesce(da_ppe, 0) + coalesce(da_intang, 0)
+       + coalesce(da_rou, 0) + coalesce(da_invprop, 0) = 0
+"""
+
+# ④ 분기 — 기준 연간이 없을 때만. 분기말 상각대상자산 잔액 대비 연환산 규모
+GATE_QUARTER_SCALE = f"""
+WITH llm AS (
+    SELECT l.rcept_no, l.fs_div, l.corp_code, l.bsns_year, l.reprt_code,
+           {_DA_WON} AS da_won,
+           CASE l.reprt_code WHEN '11013' THEN 0.25 WHEN '11012' THEN 0.5
+                             WHEN '11014' THEN 0.75 END AS factor
+      FROM derived.llm_da l
+     WHERE l.parse_status = 'done' AND l.gate_passed IS NULL
+       AND l.reprt_code IN ('11013', '11012', '11014')
+), assets AS (
+    SELECT f.corp_code, f.bsns_year, f.reprt_code, f.fs_div, sum(f.thstrm_amount) AS base
+      FROM dart.fin_stmt f
+     WHERE f.sj_div = 'BS'
+       AND f.account_id IN ({", ".join(f"'{i}'" for i in _ASSET_BASE_IDS)})
+       AND (f.corp_code, f.bsns_year, f.reprt_code) IN
+           (SELECT corp_code, bsns_year, reprt_code FROM llm)
+     GROUP BY 1, 2, 3, 4
+)
+UPDATE derived.llm_da t
+   SET gate_ratio = llm.da_won / llm.factor / a.base,
+       gate_passed = (llm.da_won / llm.factor / a.base) BETWEEN %s AND %s,
+       gate_basis = 'quarter_scale'
+  FROM llm
+  JOIN assets a
+    ON a.corp_code = llm.corp_code AND a.bsns_year = llm.bsns_year
+   AND a.reprt_code = llm.reprt_code AND a.fs_div = llm.fs_div AND a.base > 0
+ WHERE t.rcept_no = llm.rcept_no AND t.fs_div = llm.fs_div AND llm.da_won > 0
+"""
 
 COVERAGE = """
 SELECT coalesce(da_source, '산출불가') AS 경로, count(*) AS 행수,

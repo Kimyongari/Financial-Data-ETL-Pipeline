@@ -23,10 +23,12 @@ import requests
 # 프롬프트 실측 이력 (실전 연간 50건, 파서 v9 고정 — 산출/게이트 통과):
 #   v1  형식 규칙 4개               44 / 37
 #   v2  변동표'만' 강제             37 / 34  ← 과잉 보수 (멀쩡한 4건이 null 로)
-#   v2.1(현재) 변동표 '우선'으로 완화 43 / 38  ← 채택. 부분값 오류 수정 유지(효성티앤씨 등)
+#   v2.1 변동표 '우선'으로 완화 43 / 38  ← 부분값 오류 수정 유지(효성티앤씨 등)
+#   v3  (현재) 추출기 v10 에 맞춰 규칙 3(기준별 입력)·6(표 헤더 단위) 수정
 # 바꾸기 전에 같은 50건(md5 'v1v9' 시드)으로 재측정할 것.
 PROMPT = """아래는 한국 상장사 공시 원문에서 잘라낸 표들이다. 각 표 앞의
-[섹션: 제목 · 단위: X] 헤더가 그 표의 출처와 금액 단위를 알려준다.
+[섹션: 제목 · 표 앞 문장: … · 단위: X] 헤더가 그 표의 출처, 무엇에 관한 표인지,
+금액 단위를 알려준다.
 이 보고서의 **당기** 감가상각비·상각비를 찾아 JSON 하나로만 답하라.
 
 어떤 표를 읽을 것인가:
@@ -35,15 +37,21 @@ PROMPT = """아래는 한국 상장사 공시 원문에서 잘라낸 표들이�
    단 감가상각을 언급만 하는 표(리스, 손상차손 각주 등)는 무시하라.
 2. 판매비와관리비·비용 성격별 명세의 "감가상각비 및 상각비" 같은 **합계 항목을
    절대 집지 마라** — 그것은 자산별 상각이 아니다.
-3. 연결 기준 표가 있으면 연결을 우선하고 fs_div 에 "CFS"를 적어라. 연결 표가
-   없으면 별도 표를 읽고 "OFS", 연결/별도를 구분할 수 없으면 null.
+   같은 상각을 두 표에서 두 번 세지 마라. 예를 들어 현금흐름 조정 표의
+   "감가상각비"가 사용권자산을 포함한다고 적혀 있으면 사용권자산을 따로 더하지 마라.
+3. 입력된 표는 모두 같은 재무제표 기준(연결 또는 별도)의 주석에서 잘랐다.
+   fs_div 에는 표 제목으로 알 수 있으면 "CFS"(연결)·"OFS"(별도), 모르면 null.
 
 값을 어떻게 적을 것인가:
 4. 반드시 당기 표만 읽어라. 전기(비교 표시) 열의 값을 절대 집지 마라.
 5. 값은 표에 적힌 숫자 그대로 적어라 (단위 환산 금지). 단, 변동표에서 상각은
    감소라서 괄호나 음수로 표기되곤 한다 — **상각비 값은 양수로** 적어라.
-6. 단위는 unit 에 적어라. 섹션 헤더에 단위가 있으면 그것을 우선 신뢰하라.
+6. 단위는 unit 에 적어라. 값을 읽은 표의 헤더에 "단위: X"가 있으면 반드시 그것을 적어라.
 7. 확신이 없거나 표에 없는 항목은 null. 지어내지 마라 — 빈 값이 틀린 값보다 낫다.
+8. 네 항목은 서로 겹치면 안 된다. 유형자산 변동표 안에 사용권자산이나 투자부동산
+   열이 함께 있고 합계 열에 포함돼 있으면, 합계 열 값을 da_ppe 에 적고 그 항목
+   (da_rou·da_invprop)은 null 로 둬라. 별도의 리스 표에 같은 사용권자산 상각이
+   또 나와도 다시 더하지 마라.
 
 --- 표 ---
 """
@@ -132,25 +140,32 @@ def _extract_da_claude(sections: str, cfg: dict) -> dict:
         사고 켬(adaptive·low)  건당 5.6초 · 출력 944토큰 · 게이트 통과 13 · unit null 26
         사고 끔(disabled·low)  건당 1.5초 · 출력  57토큰 · 게이트 통과 16 · unit null  5
     표에서 숫자를 옮겨 적는 작업이라 사고 토큰이 비용의 절반을 넘기만 했다.
-    주의: 추출 구간에 단위 표기가 없으면 Haiku 는 unit 을 null(사고 켬) 또는 "원"(사고 끔)으로
-    답한다 — qwen 은 "천원"으로 추정했고 그게 게이트를 통과했었다 (같은 50건 통과 29).
-    모델을 Haiku 로 바꿔 전량 재실행하면 통과율이 떨어진다. docs/da-coverage-run.md 참조.
+    추출 구간에 단위 표기가 없으면 Haiku 는 unit 을 null(사고 켬) 또는 "원"(사고 끔)으로
+    답했다. 추출기 v10 부터 표마다 원문 단위를 헤더에 붙이고, 최종 단위는 헤더가
+    우선한다 (extract.resolve_unit). docs/da-coverage-run.md 참조.
     """
     for attempt in range(6):
-        r = requests.post(
-            url = f"{cfg['base_url']}/messages",
-            headers = {"x-api-key": cfg["api_key"], "anthropic-version": "2023-06-01",
-                       "content-type": "application/json"},
-            json = {
-                "model": cfg["model"],
-                "max_tokens": 4096,
-                "thinking": {"type": "disabled"},
-                "messages": [{"role": "user", "content": PROMPT + sections}],
-                "output_config": {"effort": "low",
-                                  "format": {"type": "json_schema", "schema": _claude_schema()}},
-            },
-            timeout = 180,
-        )
+        try:
+            r = requests.post(
+                url = f"{cfg['base_url']}/messages",
+                headers = {"x-api-key": cfg["api_key"], "anthropic-version": "2023-06-01",
+                           "content-type": "application/json"},
+                json = {
+                    "model": cfg["model"],
+                    "max_tokens": 4096,
+                    "thinking": {"type": "disabled"},
+                    "messages": [{"role": "user", "content": PROMPT + sections}],
+                    "output_config": {"effort": "low",
+                                      "format": {"type": "json_schema", "schema": _claude_schema()}},
+                },
+                timeout = 180,
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            # 2026-12-03 전량 실행에서 SSLEOFError·RemoteDisconnected 209건 — 잠깐 쉬면 붙는다
+            if attempt < 5:
+                time.sleep(min(2 ** attempt, 60))
+                continue
+            raise
         # 429(rate limit)·529(과부하)·5xx 는 잠깐 쉬고 재시도 — 키를 다른 서비스와 같이 쓴다
         if r.status_code in (429, 500, 502, 503, 529) and attempt < 5:
             time.sleep(min(float(r.headers.get("retry-after") or 2 ** attempt), 60))

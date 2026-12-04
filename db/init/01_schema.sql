@@ -521,13 +521,13 @@ CREATE TRIGGER calc_metrics_touch_updated_at
 -- ─────────────────────────────────────────────────────────────────────────────
 
 CREATE TABLE derived.llm_da (
-    rcept_no        char(14)    PRIMARY KEY,
+    rcept_no        char(14)    NOT NULL,
 
     -- calc_metrics 로 연결하는 키 (report_meta 역채움에서 가져옴)
     corp_code       char(8)     NOT NULL,
     bsns_year       smallint,
     reprt_code      char(5),
-    fs_div          char(3)     CHECK (fs_div IN ('OFS','CFS')),
+    fs_div          char(3)     NOT NULL CHECK (fs_div IN ('OFS','CFS')),
 
     -- LLM 이 추출한 4성분 (표에 적힌 숫자 그대로 — 단위 환산 전)
     da_ppe          numeric,
@@ -538,7 +538,8 @@ CREATE TABLE derived.llm_da (
 
     gate_passed     boolean,
     gate_ratio      numeric,
-    gate_basis      text        CHECK (gate_basis IN ('asset_scale','annual_fca','annual_llm','timeseries')),
+    gate_basis      text        CHECK (gate_basis IN ('asset_scale','annual_fca','annual_llm','timeseries',
+                                                      'quarter_scale','all_null')),
 
     parse_status    text        NOT NULL DEFAULT 'pending'
                     CHECK (parse_status IN ('pending','done','no_table','failed')),
@@ -549,25 +550,28 @@ CREATE TABLE derived.llm_da (
     parsed_at       timestamptz,
 
     fetched_at      timestamptz NOT NULL DEFAULT now(),
-    updated_at      timestamptz NOT NULL DEFAULT now()
+    updated_at      timestamptz NOT NULL DEFAULT now(),
+
+    -- 원문 하나에 연결 주석과 별도 주석이 함께 있다 — 기준마다 한 행
+    PRIMARY KEY (rcept_no, fs_div)
 );
 
 COMMENT ON TABLE derived.llm_da IS
     '공시 원문 주석의 자산 변동표를 LLM 으로 파싱한 감가상각 4성분. '
-    '원문 1건 = 행 1건. gate_passed=true 만 calc_metrics 에 반영';
-COMMENT ON COLUMN derived.llm_da.rcept_no     IS '파싱한 원문의 접수번호 (PK)';
+    '(원문, 기준) 1건 = 행 1건. gate_passed=true 만 calc_metrics 에 반영';
+COMMENT ON COLUMN derived.llm_da.rcept_no     IS '파싱한 원문의 접수번호';
 COMMENT ON COLUMN derived.llm_da.corp_code    IS '어느 회사';
 COMMENT ON COLUMN derived.llm_da.bsns_year    IS '사업연도 (report_meta 역채움 출처)';
 COMMENT ON COLUMN derived.llm_da.reprt_code   IS '보고서 코드';
-COMMENT ON COLUMN derived.llm_da.fs_div       IS 'LLM 이 읽은 표의 기준 (연결 우선)';
+COMMENT ON COLUMN derived.llm_da.fs_div       IS '읽은 주석의 기준 — CFS 연결주석 / OFS 별도주석 (calc_metrics 행과 같은 기준)';
 COMMENT ON COLUMN derived.llm_da.da_ppe       IS '유형자산 감가상각비 (표 원값)';
 COMMENT ON COLUMN derived.llm_da.da_intang    IS '무형자산 상각비 (표 원값)';
 COMMENT ON COLUMN derived.llm_da.da_rou       IS '사용권자산 상각비 (표 원값)';
 COMMENT ON COLUMN derived.llm_da.da_invprop   IS '투자부동산 상각비 (표 원값)';
-COMMENT ON COLUMN derived.llm_da.unit         IS 'LLM 이 병기한 단위 — 원 환산은 반영 단계 SQL 이 한다';
+COMMENT ON COLUMN derived.llm_da.unit         IS '금액 단위 — 원문 표 앞 "(단위: X)" 우선, 없으면 LLM 판단. 원 환산은 반영 단계 SQL 이 한다';
 COMMENT ON COLUMN derived.llm_da.gate_passed  IS '연간 대비 산술 게이트 통과 여부. NULL = 게이트 기준 없음(연간 da 부재)';
 COMMENT ON COLUMN derived.llm_da.gate_ratio   IS '기대값 대비 실제 비율 (기각 사유 추적)';
-COMMENT ON COLUMN derived.llm_da.gate_basis   IS '게이트 판정 근거: asset_scale 자산규모 / annual_fca·annual_llm 연간 대비 / timeseries 시계열 기각';
+COMMENT ON COLUMN derived.llm_da.gate_basis   IS '게이트 판정 근거: asset_scale 자산규모 / annual_fca·annual_llm 연간 대비 / timeseries 시계열 기각 / quarter_scale 분기 자산규모 / all_null 값 없음';
 COMMENT ON COLUMN derived.llm_da.parse_status IS 'pending / done / no_table(변동표 못 찾음) / failed';
 COMMENT ON COLUMN derived.llm_da.parse_attempts IS 'LLM 파싱 시도 횟수 — 게이트 기각분 재파싱의 상한 판정에 쓴다 (기본 3회)';
 COMMENT ON COLUMN derived.llm_da.parse_err    IS '실패 사유';
