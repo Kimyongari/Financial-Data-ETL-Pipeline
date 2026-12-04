@@ -35,6 +35,9 @@ from lxml import etree
 _TABLE_RE = re.compile(r"<TABLE[^>]*>.*?</TABLE>", re.IGNORECASE | re.DOTALL)
 _TITLE_RE = re.compile(r"<TITLE[^>]*>(.*?)</TITLE>", re.IGNORECASE | re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
+# 원문은 본문 + 첨부 감사보고서 xml 을 이어 붙인 것이다 (dart.datas.read_document_zip).
+# 파일마다 <DOCUMENT> 루트가 하나씩이라 이것이 파일 경계다.
+_DOC_START = re.compile(r"<DOCUMENT[\s>]")
 
 _DA_KW = ("감가상각", "상각비", "상각액", "상각누계")
 _ASSET_KW = ("유형자산", "무형자산", "사용권자산", "투자부동산")
@@ -136,17 +139,21 @@ def note_regions(file_cts: str, titles: list[tuple[int, str]] | None = None) -> 
     첨부 감사보고서의 "주석"을 쓰고, 기준은 머리말("○○와 그 종속기업")로 가린다.
     """
     titles = titles if titles is not None else _titles(file_cts)
+    # 영역과 머리말은 자기 파일을 넘지 않는다 — 본문 마지막 주석이 뒤에 붙은 감사보고서까지
+    # 번지거나, 별도 감사보고서 머리말이 다음 연결감사보고서의 "그 종속기업"을 읽지 않게
+    bounds = [m.start() for m in _DOC_START.finditer(file_cts)][1:] + [len(file_cts)]
     body: dict[str, tuple[int, int, str]] = {}
     attached: dict[str, tuple[int, int, str]] = {}
     for i, (pos, t) in enumerate(titles):
         compact = t.replace(" ", "")
         if "주석" not in compact:
             continue
+        doc_end = next(b for b in bounds if b > pos)
         if "연결재무제표" in compact or "재무제표" in compact:
             fs, into = ("CFS" if "연결재무제표" in compact else "OFS"), body
             end = next((p for p, tt in titles[i + 1:] if _REGION_END.match(tt)), len(file_cts))
         elif re.sub(r"^[0-9IVX\-.]+", "", compact) == "주석":
-            head = _plain(file_cts[pos:pos + 1500])[:500]
+            head = _plain(file_cts[pos:min(pos + 1500, doc_end)])[:500]
             fs, into = ("CFS" if _CONS_HEAD.search(head) else "OFS"), attached
             end = titles[i + 1][0] if i + 1 < len(titles) else len(file_cts)
             t = f"(첨부 감사보고서) {t}"
@@ -154,6 +161,7 @@ def note_regions(file_cts: str, titles: list[tuple[int, str]] | None = None) -> 
             continue
         if fs in into:
             continue
+        end = min(end, doc_end)
         if _has_da_table(file_cts[pos:end]):      # "해당사항 없음" 같은 빈 영역은 건너뛴다
             into[fs] = (pos, end, t)
     return body or attached
