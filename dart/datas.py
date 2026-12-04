@@ -2,7 +2,7 @@
 
     corpCode.xml    전체 고유번호 → 상장사 목록 (fetch_corp_list / listed_only)
     list.json       회사별 공시 목록 (get_reports)
-    document.xml    공시 원문 ZIP → 텍스트 (get_ori_file)
+    document.xml    공시 원문 ZIP → 본문+첨부 텍스트 (get_report)
 
 corpCode.xml 이 먼저인 이유: company.json / list.json 은 corp_code 를 하나씩
 받는 엔드포인트라 무엇을 조회할지 목록이 먼저 필요하고, 그 유일한 출처가
@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import zipfile
 
 from lxml import etree
 
-from .client import DartClient
+from .client import DartClient, DartError
 from .normalize import RE_STOCK_CODE, clean
 
 log = logging.getLogger(__name__)
@@ -109,36 +110,54 @@ def get_reports_meta(client: DartClient, corp_code: str, bgn_de: str = '20200101
         unique_reports.append(report)
     return unique_reports
 
-def get_report(client: DartClient, report_meta:dict) -> dict:
-    path = 'document.xml'
-    rcept_no = report_meta.get('rcept_no', "")
-    report_nm = report_meta.get("report_nm", "")
-    rcept_dt = report_meta.get("rcept_dt", "")
+# 원문 zip 안의 xml 은 본문({rcept_no}.xml)과 첨부({rcept_no}_00760.xml 감사보고서,
+# _00761 연결감사보고서 …)로 나뉘고, zip 안 순서는 정해져 있지 않다. 첫 파일만 쓰면
+# 사업보고서의 44% 가 본문 대신 감사보고서 하나만 남아 연결·별도 중 한 기준이 통째로
+# 빠졌다 (2026-12 실측). 그래서 본문 → 첨부(파일명 순)로 모두 이어 붙인다.
+_XML_DECL = re.compile(r"^\ufeff?\s*<\?xml[^>]*\?>\s*")
 
-    blob = client.call_bytes(path = path, rcept_no = rcept_no)
 
-    with zipfile.ZipFile(file = io.BytesIO(initial_bytes = blob)) as z:
-        name = next(n for n in z.namelist() if n.lower().endswith(".xml"))
-        raw = z.read(name)
-
-    # 선언을 믿지 않고 순서대로 시도한다
-    text = ""
+def _decode(raw: bytes) -> str:
+    """선언을 믿지 않고 순서대로 시도한다. 파일마다 인코딩이 다를 수 있다."""
     for enc in ("utf-8", "euc-kr", "cp949"):
         try:
-            text = raw.decode(enc)
-            break
+            return raw.decode(enc)
         except UnicodeDecodeError:
             continue
-    else:
-        text = raw.decode("utf-8", errors = "replace")   # 마지막 수단
+    return raw.decode("utf-8", errors = "replace")   # 마지막 수단
 
-    result = {
+
+def _part_order(name: str, rcept_no: str) -> tuple[bool, str]:
+    """본문(파일명이 접수번호 그대로)이 먼저, 첨부는 파일명 순."""
+    stem = name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    return (stem != rcept_no, stem)
+
+
+def read_document_zip(blob: bytes, rcept_no: str) -> str:
+    """document.xml zip → 본문과 첨부 xml 을 모두 이어 붙인 텍스트.
+
+    둘째 파일부터는 XML 선언을 떼어 문서 중간에 선언이 끼지 않게 한다. 각 파일의
+    <DOCUMENT> 루트는 그대로 두므로 제목(<TITLE>)·표(<TABLE>) 위치로 영역을 찾는
+    소비자(derived.extract)는 파일 경계를 넘지 않고 그대로 동작한다.
+    """
+    with zipfile.ZipFile(file = io.BytesIO(initial_bytes = blob)) as z:
+        names = sorted((n for n in z.namelist() if n.lower().endswith(".xml")),
+                       key = lambda n: _part_order(n, rcept_no))
+        if not names:
+            raise DartError(f"{rcept_no}: 원문 zip 에 xml 이 없음 ({z.namelist()[:5]})")
+        parts = [_decode(z.read(n)) for n in names]
+    return "\n".join([parts[0]] + [_XML_DECL.sub("", p, count = 1) for p in parts[1:]])
+
+
+def get_report(client: DartClient, report_meta: dict) -> dict:
+    rcept_no = report_meta.get("rcept_no", "")
+    blob = client.call_bytes(path = "document.xml", rcept_no = rcept_no)
+    return {
         "rcept_no": rcept_no,
-        "rcept_dt": rcept_dt,
-        "report_nm": report_nm,
-        "file_cts": text
+        "rcept_dt": report_meta.get("rcept_dt", ""),
+        "report_nm": report_meta.get("report_nm", ""),
+        "file_cts": read_document_zip(blob = blob, rcept_no = rcept_no),
     }
-    return result
 
 
 def get_stmts(client: DartClient, corp_code: str, begin_year: int = 2020,
